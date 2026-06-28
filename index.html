@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <title>Análisis Estacional RM: Ingresos</title>
+  <script src="https://cdn.plot.ly/plotly-latest.min.js"></script>
+  <style>
+    body { font-family: 'DM Sans', sans-serif; background: #faf7f2; color: #1e2027; margin: 0; padding: 40px; }
+    h1 { font-size: 24px; margin-bottom: 5px; text-align: center; }
+    #subtitle { text-align: center; color: #666; margin-bottom: 20px; }
+    #chart { width: 100%; height: 600px; background: white; border-radius: 16px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); padding: 10px; margin-bottom: 20px; }
+    .controls { display: flex; align-items: center; justify-content: center; gap: 16px; margin-bottom: 20px; flex-wrap: wrap; }
+    #toggle-sound { padding: 10px 22px; border: none; border-radius: 8px; cursor: pointer; font-weight: 700; font-size: 14px; transition: 0.3s; }
+    .on  { background: #d4500a; color: white; }
+    .off { background: #6c757d; color: white; }
+    #sound-indicator {
+      font-size: 13px; color: #555; padding: 8px 16px;
+      background: white; border-radius: 8px; border: 1px solid #ddd;
+      min-width: 300px; text-align: center;
+    }
+    #ia-box {
+      background: white; border-radius: 16px; padding: 20px; text-align: center;
+      box-shadow: 0 4px 6px rgba(0,0,0,0.1); border-left: 6px solid #6c757d;
+      font-size: 1.2rem; transition: all 0.3s ease;
+    }
+    .ia-activa { border-left-color: #d4500a !important; background-color: #fff0e8 !important; }
+    .legend-sound { text-align: center; font-size: 12px; color: #888; margin-top: 12px; margin-bottom: 20px; }
+  </style>
+</head>
+<body>
+
+  <h1>¿Cómo influye la estación en la variación de ingresos en el mercado mayorista en la RM (2022-2025)?</h1>
+  <p id="subtitle">Pase el mouse sobre <strong>cada segmento</strong> para escuchar su magnitud. Más ingreso = más monedas.</p>
+
+  <div class="controls">
+    <button id="toggle-sound" class="on" onclick="toggleSound()">🔊 Sonido: Activado</button>
+    <div id="sound-indicator">Pase el mouse sobre el gráfico…</div>
+  </div>
+
+  <div id="chart"></div>
+
+  <p class="legend-sound">🪙 1 moneda grave = ingreso bajo &nbsp;|&nbsp; 🪙🪙🪙🪙 muchas monedas agudas = ingreso alto</p>
+
+  <div id="ia-box">
+    💡 <strong>Cámara IA:</strong> Conectando con el servidor...
+  </div>
+
+<script>
+// ═══════════════════════════════════════════════════════════════
+// 1. ESTADO GLOBAL
+// ═══════════════════════════════════════════════════════════════
+let isSoundEnabled = true;
+let audioCtx = null;
+let coinBuffer = null;
+let lastKey = null;
+let hoverDebounce = null;
+
+function getCtx() {
+  // Cierra el contexto anterior → corta cualquier sonido en curso, sin solapamiento
+  if (audioCtx && audioCtx.state !== 'closed') audioCtx.close();
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  return audioCtx;
+}
+
+function toggleSound() {
+  const btn = document.getElementById('toggle-sound');
+  isSoundEnabled = !isSoundEnabled;
+  btn.innerText = isSoundEnabled ? "🔊 Sonido: Activado" : "🔇 Sonido: Desactivado";
+  btn.className  = isSoundEnabled ? "on" : "off";
+  if (!isSoundEnabled) setIndicator("Sonido desactivado.");
+}
+
+function setIndicator(text) {
+  document.getElementById('sound-indicator').innerText = text;
+}
+
+function formatCLP(v) {
+  return new Intl.NumberFormat('es-CL', { style:'currency', currency:'CLP', maximumFractionDigits:0 }).format(v);
+}
+
+
+async function loadCoin() {
+  try {
+    const tmpCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const resp   = await fetch('audio/coin2.mp3');
+    const arr    = await resp.arrayBuffer();
+    coinBuffer   = await tmpCtx.decodeAudioData(arr);
+    await tmpCtx.close();
+    console.log('coin2.mp3 cargado');
+  } catch(e) {
+    console.warn('No se pudo cargar audio/coin2.mp3:', e);
+  }
+}
+loadCoin();
+
+// Reproduce una instancia del sonido con pitch y volumen específicos
+function playCoin(ctx, pitchRate, volumen, startTime) {
+  if (!coinBuffer) return;
+  const src = ctx.createBufferSource();
+  src.buffer = coinBuffer;
+  src.playbackRate.value = pitchRate;
+  const gain = ctx.createGain();
+  gain.gain.value = volumen;
+  src.connect(gain);
+  gain.connect(ctx.destination);
+  src.start(startTime);
+}
+
+// ═══════════════════════════════════════════════════════════════
+// 3. PARÁMETROS DE SONIFICACIÓN
+// ═══════════════════════════════════════════════════════════════
+// Pitch base por producto — misma moneda, distinto tono para diferenciar verdura
+const productPitch = {
+  "Cebolla": 1.0,    // más aguda — mayor ingreso promedio
+  "Papa":    1.0,
+  "Tomate":  1.0,
+  "Limón":   1.0,
+  "Plátano": 1.0,   // más grave — menor ingreso promedio
+};
+
+// Todos los valores se escalan contra el mismo máximo global → comparación honesta
+const GLOBAL_MAX = 7_071_541;  // Cebolla Dic — el mayor valor del dataset
+
+function sonarSegmento(producto, valor, mes) {
+  if (!isSoundEnabled) return;
+  const ctx = getCtx();  // corta el sonido anterior automáticamente
+  const proporcion = Math.min(valor / GLOBAL_MAX, 1.0);
+
+  const basePitch = productPitch[producto] || 1.0;
+  const pitch     = basePitch * (1 + proporcion * 0.25); // sube hasta +25% según valor
+  const vol       = 0.2 + proporcion * 0.6;              // suave → fuerte
+  const pulsos    = Math.round(1 + proporcion * 6);       // 1 → 7 monedas
+  const intervalo = 0.38 - proporcion * 0.22;            // más rápido si ingreso alto
+
+  for (let i = 0; i < pulsos; i++) {
+    playCoin(ctx, pitch, vol, ctx.currentTime + i * intervalo);
+  }
+
+  const monedas = '🪙'.repeat(Math.min(pulsos, 7));
+  setIndicator(`${producto} · ${mes} · ${formatCLP(valor)} ${monedas}`);
+}
+
+// ═══════════════════════════════════════════════════════════════
+// 4. DATOS Y GRÁFICO
+// ═══════════════════════════════════════════════════════════════
+const rawData = {"columns":["Month","Producto","Ingreso Bruto"],"data":[[1,"Cebolla",5150592],[1,"Limón",1312787],[1,"Papa",1864866],[1,"Plátano",1197312],[1,"Tomate",1841643],[2,"Cebolla",4615364],[2,"Limón",1335769],[2,"Papa",1569346],[2,"Plátano",1041166],[2,"Tomate",1698874],[3,"Cebolla",4141926],[3,"Limón",2018432],[3,"Papa",1915088],[3,"Plátano",1377149],[3,"Tomate",2387828],[4,"Cebolla",1471610],[4,"Limón",1662633],[4,"Papa",1597520],[4,"Plátano",1135651],[4,"Tomate",2060543],[5,"Cebolla",1231101],[5,"Limón",983437],[5,"Papa",1561600],[5,"Plátano",986922],[5,"Tomate",1736698],[6,"Cebolla",1009032],[6,"Limón",438483],[6,"Papa",1601591],[6,"Plátano",968659],[6,"Tomate",1071538],[7,"Cebolla",1076479],[7,"Limón",328573],[7,"Papa",1756607],[7,"Plátano",1145300],[7,"Tomate",983679],[8,"Cebolla",1270835],[8,"Limón",291069],[8,"Papa",1987655],[8,"Plátano",1141338],[8,"Tomate",1026269],[9,"Cebolla",1902096],[9,"Limón",473706],[9,"Papa",1729696],[9,"Plátano",996517],[9,"Tomate",1075304],[10,"Cebolla",4502867],[10,"Limón",403383],[10,"Papa",2374595],[10,"Plátano",1265296],[10,"Tomate",1238909],[11,"Cebolla",6563381],[11,"Limón",630777],[11,"Papa",2223834],[11,"Plátano",1377367],[11,"Tomate",1463503],[12,"Cebolla",7071541],[12,"Limón",792852],[12,"Papa",1649479],[12,"Plátano",1080098],[12,"Tomate",1464527]]};
+
+const monthNames = ['Ene','Feb','Mar','Abr','May','Jun','Jul','Ago','Sep','Oct','Nov','Dic'];
+
+// Orden de mayor a menor ingreso promedio anual → base de la pila abajo, más honesto visualmente
+const products = ["Cebolla","Papa","Tomate","Limón","Plátano"];
+const colors   = ["#d4500a","#5b8c5a","#c03060","#f0a500","#3a7abf"];
+
+const paletaIA = {
+  "Tomate":  "#E63946",
+  "Plátano": "#F4A261",
+  "Papa":    "#A08A75",
+  "Limón":   "#A7C957",
+  "Cebolla": "#8338EC"
+};
+
+function getValue(mes, prod) {
+  const row = rawData.data.find(d => d[0] === mes && d[1] === prod);
+  return row ? row[2] : 0;
+}
+
+function getTraces(months, paleta) {
+  return products.map((prod, i) => ({
+    x: months.map(m => monthNames[m-1]),
+    y: months.map(m => getValue(m, prod)),
+    name: prod,
+    type: 'bar',
+    marker: { color: paleta ? (paleta[prod] || colors[i]) : colors[i] },
+    hovertemplate: '<b>%{data.name}</b><br>Ingreso: $%{y:,.0f} CLP<extra></extra>'
+  }));
+}
+
+const allMonths = [1,2,3,4,5,6,7,8,9,10,11,12];
+
+const layout = {
+  barmode: 'stack',
+  hovermode: 'closest',   // detecta segmento exacto, no columna entera
+  margin: { t: 150, b: 60, l: 80, r: 50 },
+  xaxis: { title: 'Mes' },
+  yaxis: { title: 'Ingreso Bruto (CLP)', tickformat: '$.2s' },
+  plot_bgcolor: '#fff',
+  paper_bgcolor: '#fff',
+  legend: { orientation: "h", xanchor: "left", x: 0, y: 1.22, title: { text: "Producto:" } },
+  updatemenus: [{
+    x: 0.95, y: 1.22, xanchor: "right", yanchor: "top",
+    bgcolor: '#f0ede8', bordercolor: '#ccc', borderwidth: 1,
+    buttons: [
+      { label: 'Todo el año',  method: 'restyle', args: [{ x: [allMonths.map(m=>monthNames[m-1])], y: getTraces(allMonths).map(t=>t.y) }] },
+      { label: '☀️ Verano',   method: 'restyle', args: [{ x: [['Dic','Ene','Feb']], y: getTraces([12,1,2]).map(t=>t.y) }] },
+      { label: '🍂 Otoño',    method: 'restyle', args: [{ x: [['Mar','Abr','May']], y: getTraces([3,4,5]).map(t=>t.y) }] },
+      { label: '❄️ Invierno', method: 'restyle', args: [{ x: [['Jun','Jul','Ago']], y: getTraces([6,7,8]).map(t=>t.y) }] },
+      { label: '🌸 Primavera',method: 'restyle', args: [{ x: [['Sep','Oct','Nov']], y: getTraces([9,10,11]).map(t=>t.y) }] }
+    ]
+  }]
+};
+
+const chartDiv = document.getElementById('chart');
+Plotly.newPlot(chartDiv, getTraces(allMonths), layout, { responsive: true });
+
+// ═══════════════════════════════════════════════════════════════
+// 5. EVENTOS DE HOVER — sonido por segmento sin solapamiento
+// ═══════════════════════════════════════════════════════════════
+chartDiv.on('plotly_hover', (data) => {
+  if (!isSoundEnabled || !data.points?.length) return;
+  const pt  = data.points[0];
+  const key = `${pt.data.name}-${pt.x}`;
+  if (key === lastKey) return;
+  lastKey = key;
+  if (hoverDebounce) clearTimeout(hoverDebounce);
+  hoverDebounce = setTimeout(() => sonarSegmento(pt.data.name, pt.y, pt.x), 60);
+});
+
+chartDiv.on('plotly_unhover', () => {
+  lastKey = null;
+  if (hoverDebounce) clearTimeout(hoverDebounce);
+  setIndicator("Pase el mouse sobre el gráfico…");
+});
+
+// ═══════════════════════════════════════════════════════════════
+// 6. WEBSOCKET — detector YOLO (lógica original intacta)
+// ═══════════════════════════════════════════════════════════════
+const iaBox = document.getElementById('ia-box');
+const socket = new WebSocket('ws://127.0.0.1:8000/ws/dashboard');
+let temporizadorRestaurar;
+
+socket.onopen = function() {
+  iaBox.innerHTML = "🟢 <strong>Cámara IA Lista:</strong> Muestra productos a la cámara...";
+  iaBox.style.borderLeftColor = "#52B788";
+};
+
+socket.onmessage = function(evento) {
+  const datos = JSON.parse(evento.data);
+  const frutasDetectadas = datos.frutas;
+
+  if (frutasDetectadas && frutasDetectadas.length > 0) {
+    const todosLosTrazos = getTraces(allMonths, paletaIA);
+    const trazasFiltradas = todosLosTrazos.filter(t => frutasDetectadas.includes(t.name));
+
+    if (trazasFiltradas.length > 0) {
+      Plotly.react(chartDiv, trazasFiltradas, layout);
+
+      // Sonido de alerta IA usando la misma moneda, pitch neutro
+      if (isSoundEnabled && coinBuffer) {
+        const ctx = getCtx();
+        playCoin(ctx, 1.2, 0.5, ctx.currentTime);
+      }
+
+      iaBox.innerHTML = `🎥 <strong style="color:#d4500a">DETECTANDO: ${frutasDetectadas.join(" + ").toUpperCase()}</strong>`;
+      iaBox.classList.add('ia-activa');
+
+      clearTimeout(temporizadorRestaurar);
+      temporizadorRestaurar = setTimeout(() => {
+        iaBox.classList.remove('ia-activa');
+        Plotly.react(chartDiv, getTraces(allMonths), layout);
+        iaBox.innerHTML = "🟢 <strong>Esperando:</strong> Muestra productos en la cámara.";
+      }, 2500);
+    }
+  }
+};
+
+socket.onclose = function() {
+  iaBox.innerHTML = "strong>Error:</strong> El servidor de Python está apagado.";
+  iaBox.style.borderLeftColor = "#E76F51";
+};
+</script>
+</body>
+</html>
